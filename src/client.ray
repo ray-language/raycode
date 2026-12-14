@@ -389,7 +389,6 @@ fn produced_text(m: Message) -> string {
     all
 }
 
-
 /// One streamed round-trip: the answer is painted through `paint` as it arrives, piece by
 /// piece, and the assembled `Reply` comes back exactly as the non-streaming path would
 /// deliver it — same tool calls, same usage, same stop reason.
@@ -530,8 +529,6 @@ fn stream_responses(stream: http.Stream, paint: fn(string) -> unit) -> Result<Re
     }
     Result.Ok(responses.assembled(a))
 }
-
-
 
 // Un fragmento del cuerpo para los mensajes de error: lo bastante para diagnosticar.
 fn short(s: string) -> string {

@@ -159,7 +159,12 @@ fn only_transient_failures_are_retried() {
 @test
 fn openai_bodies_carry_system_tools_and_history() {
     let c = base_config("llama");
-    let body = openai.build_body(bridge.config_of(c, 1), bridge.tools_of(tools.registry(false)), [message.user("hi")], false);
+    let body = openai.build_body(
+        bridge.config_of(c, 1),
+        bridge.tools_of(tools.registry(false)),
+        [message.user("hi")],
+        false
+    );
     assert(body.contains("\"role\":\"system\""));
     assert(body.contains("\"role\":\"user\""));
     assert(body.contains("\"name\":\"read_file\""));
@@ -222,7 +227,12 @@ fn anthropic_assistant_blocks_are_replayed_verbatim() {
             assert_eq(r.message.tool_calls.len(), 1);
             assert_eq(r.message.tool_calls[0].arguments, `{"path":"x"}`);
             assert(r.message.raw.contains("sig"));
-            let body = anthropic.build_body(bridge.config_of(base_config("anthropic"), 1), bridge.tools_of([]), [r.message], false);
+            let body = anthropic.build_body(
+                bridge.config_of(base_config("anthropic"), 1),
+                bridge.tools_of([]),
+                [r.message],
+                false
+            );
             assert(body.contains("\"signature\":\"sig\""));
         },
     }
@@ -647,7 +657,12 @@ fn a_streamed_anthropic_answer_keeps_its_blocks() {
     // Lo que se reenvía lleva el bloque de razonamiento con su firma.
     assert(reply.message.raw.contains("sig123"));
     assert(reply.message.raw.contains("thinking"));
-    let replay = anthropic.build_body(bridge.config_of(base_config("anthropic"), 1), bridge.tools_of([]), [reply.message], false);
+    let replay = anthropic.build_body(
+        bridge.config_of(base_config("anthropic"), 1),
+        bridge.tools_of([]),
+        [reply.message],
+        false
+    );
     assert(replay.contains("\"signature\":\"sig123\""));
 }
 
@@ -930,7 +945,12 @@ fn the_mode_comes_from_the_flags_and_reaches_the_prompt() {
 fn the_anthropic_body_marks_what_can_be_cached() {
     let c = base_config("anthropic");
     let reg = tools.registry(true);
-    let body = anthropic.build_body(bridge.config_of(c, 1), bridge.tools_of(reg), [message.user("hello")], false);
+    let body = anthropic.build_body(
+        bridge.config_of(c, 1),
+        bridge.tools_of(reg),
+        [message.user("hello")],
+        false
+    );
     // El prompt de sistema viaja como LISTA de bloques, no como cadena suelta: es lo que
     // permite marcarlo. (`json.stringify` ordena las claves, así que se mira la forma.)
     assert(body.contains(`"system":[{`));
@@ -952,7 +972,12 @@ fn the_anthropic_body_marks_what_can_be_cached() {
     }
     assert_eq(marks, 2);
     // Sin herramientas, solo la del prompt.
-    let bare = anthropic.build_body(bridge.config_of(c, 1), bridge.tools_of([]), [message.user("hello")], false);
+    let bare = anthropic.build_body(
+        bridge.config_of(c, 1),
+        bridge.tools_of([]),
+        [message.user("hello")],
+        false
+    );
     assert(bare.contains("cache_control"));
     assert(!bare.contains("\"tools\""));
 }
@@ -1050,13 +1075,19 @@ fn the_output_ceiling_goes_under_the_name_the_endpoint_wants() {
     // Un servidor compatible cualquiera: el nombre de toda la vida.
     let local = base_config("llama");
     assert_eq(local.max_tokens_field, config.MAX_TOKENS);
-    assert(openai.build_body(bridge.config_of(local, 1), bridge.tools_of([]), [message.user("hi")], false).contains(`"max_tokens"`));
+    assert(openai.build_body(bridge.config_of(local, 1), bridge.tools_of([]), [message.user("hi")], false)
+        .contains(`"max_tokens"`));
     // OpenAI mismo: el nombre que quieren sus modelos nuevos. Se decide con la URL final,
     // no con el perfil.
     match (config.load(["-p", "openai", "-m", "gpt-5"])) {
         Result.Ok(c) => {
             assert_eq(c.max_tokens_field, config.MAX_COMPLETION_TOKENS);
-            let body = openai.build_body(bridge.config_of(c, 1), bridge.tools_of([]), [message.user("hi")], false);
+            let body = openai.build_body(
+                bridge.config_of(c, 1),
+                bridge.tools_of([]),
+                [message.user("hi")],
+                false
+            );
             assert(body.contains(`"max_completion_tokens"`));
             assert(!body.contains(`"max_tokens"`));
         },
@@ -1222,7 +1253,10 @@ fn a_complaint_about_a_parameter_fixes_the_request() {
         ) != ""
     );
     assert(c.temperature < 0.0);
-    assert(!openai.build_body(bridge.config_of(c, 1), bridge.tools_of([]), [message.user("hi")], false).contains(`"temperature"`));
+    assert(
+        !openai.build_body(bridge.config_of(c, 1), bridge.tools_of([]), [message.user("hi")], false)
+            .contains(`"temperature"`)
+    );
     // Y una queja que no es sobre un parámetro no toca nada.
     assert_eq(client.adapt_to(c, "HTTP 500 from the provider"), "");
 }
@@ -1563,9 +1597,19 @@ fn mcp_remote_tools_enter_the_catalogue_and_dispatch() {
     c.mcp_instructions = block;
     assert(config.system_prompt(c).starts_with(c.system));
     assert(config.system_prompt(c).contains("llms.txt"));
-    let body = openai.build_body(bridge.config_of(c, 1), bridge.tools_of(catalogue), [message.user("hi")], false);
+    let body = openai.build_body(
+        bridge.config_of(c, 1),
+        bridge.tools_of(catalogue),
+        [message.user("hi")],
+        false
+    );
     assert(body.contains("llms.txt"));
-    let anthropic_body = anthropic.build_body(bridge.config_of(base_config("anthropic"), 1), bridge.tools_of(catalogue), [message.user("hi")], false);
+    let anthropic_body = anthropic.build_body(
+        bridge.config_of(base_config("anthropic"), 1),
+        bridge.tools_of(catalogue),
+        [message.user("hi")],
+        false
+    );
     assert(!anthropic_body.contains("Instructions from the MCP server"));
     // El catálogo son las herramientas del servidor más `read_resource` para sus recursos.
     assert_eq(servers[0].tool_count + 1, catalogue.len());
