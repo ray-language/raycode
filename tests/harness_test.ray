@@ -1,13 +1,14 @@
 // Pruebas del harness: resolución de configuración, traducción a cada protocolo y
 // contabilidad. No tocan la red: se ejercita el par construir-cuerpo / parsear-respuesta.
 import src/config;
-import src/openai;
-import src/anthropic;
+import llm/openai;
+import llm/anthropic;
 import src/responses;
 import src/tools;
 import src/usage;
 import src/ui;
-import src/message;
+import llm/message;
+import src/bridge;
 import src/lineedit;
 import src/client;
 import std/time;
@@ -15,6 +16,7 @@ import std/fs;
 import src/render;
 import src/syntax;
 import src/mcp;
+import mcp/protocol;
 import std/json;
 import std/process;
 import net/webserver;
@@ -106,7 +108,7 @@ fn the_picker_filters_case_insensitively_and_keeps_order() {
 @test
 fn every_request_identifies_the_client_and_the_conversation() {
     let c = base_config("llama");
-    let h = openai.headers(c);
+    let h = openai.headers(bridge.config_of(c, 1));
     match (get(h, "User-Agent")) {
         Option.Some(ua) => assert_eq(ua, "raycode/${config.VERSION}"),
         Option.None => panic("no User-Agent"),
@@ -125,7 +127,7 @@ fn every_request_identifies_the_client_and_the_conversation() {
     // `-H` añade cabeceras y manda sobre las del adaptador; se valida el formato.
     match (config.load(["-m", "m", "-H", "X-Team: blue", "-H", "Accept: text/plain"])) {
         Result.Ok(with) => {
-            let a = anthropic.headers(with);
+            let a = anthropic.headers(bridge.config_of(with, 1));
             match (get(a, "X-Team")) {
                 Option.Some(v) => assert_eq(v, "blue"),
                 Option.None => panic("no X-Team"),
@@ -158,7 +160,12 @@ fn only_transient_failures_are_retried() {
 @test
 fn openai_bodies_carry_system_tools_and_history() {
     let c = base_config("llama");
-    let body = openai.build_body(c, tools.registry(false), [message.user("hi")]);
+    let body = openai.build_body(
+        bridge.config_of(c, 1),
+        bridge.tools_of(tools.registry(false)),
+        [message.user("hi")],
+        false
+    );
     assert(body.contains("\"role\":\"system\""));
     assert(body.contains("\"role\":\"user\""));
     assert(body.contains("\"name\":\"read_file\""));
@@ -177,7 +184,7 @@ fn openai_replies_become_tool_calls() {
             assert_eq(r.usage.input_tokens, 10);
             assert_eq(r.usage.output_tokens, 4);
             assert_eq(r.usage.cached_tokens, 6);
-            assert_eq(r.usage.measured, 1);
+            assert(r.usage.measured);
             assert_eq(r.stop_reason, "tool_calls");
         },
     }
@@ -204,7 +211,7 @@ fn anthropic_merges_consecutive_tool_results() {
         message.tool_result("a", "one"),
         message.tool_result("b", "two")
     ];
-    let body = anthropic.build_body(c, [], history);
+    let body = anthropic.build_body(bridge.config_of(c, 1), bridge.tools_of([]), history, false);
     // Los dos resultados viajan en un ÚNICO turno de usuario, como exige el protocolo.
     assert_eq(body.split("\"role\":\"user\"").len() - 1, 2);
     assert(body.contains("\"tool_use_id\":\"a\""));
@@ -221,7 +228,12 @@ fn anthropic_assistant_blocks_are_replayed_verbatim() {
             assert_eq(r.message.tool_calls.len(), 1);
             assert_eq(r.message.tool_calls[0].arguments, `{"path":"x"}`);
             assert(r.message.raw.contains("sig"));
-            let body = anthropic.build_body(base_config("anthropic"), [], [r.message]);
+            let body = anthropic.build_body(
+                bridge.config_of(base_config("anthropic"), 1),
+                bridge.tools_of([]),
+                [r.message],
+                false
+            );
             assert(body.contains("\"signature\":\"sig\""));
         },
     }
@@ -233,8 +245,7 @@ fn tool_failures_come_back_as_text() {
     assert(tools.execute(reg, no_servers(), "nope", "{}").contains("unknown tool"));
     assert(tools.execute(reg, no_servers(), "read_file", "not json").contains("not valid JSON"));
     assert(tools.execute(reg, no_servers(), "read_file", "{}").contains("missing required string"));
-    assert(tools
-        .execute(reg, no_servers(), "read_file", `{"path":"/nonexistent/x"}`)
+    assert(tools.execute(reg, no_servers(), "read_file", `{"path":"/nonexistent/x"}`)
         .starts_with("error:"));
 }
 
@@ -245,8 +256,7 @@ fn the_shell_tool_is_opt_in() {
     assert(tools.offers(tools.registry(true), "run_command"));
     assert(!tools.offers(tools.registry(false), "run_command"));
     // Y sin `--allow-exec` no se ejecuta aunque el modelo lo pida por su nombre.
-    assert(tools
-        .execute(tools.registry(false), no_servers(), "run_command", `{"command":"echo no"}`)
+    assert(tools.execute(tools.registry(false), no_servers(), "run_command", `{"command":"echo no"}`)
         .contains("unknown tool"));
 }
 
@@ -315,15 +325,16 @@ fn a_reply_without_usage_is_not_zero_usage() {
     )) {
         Result.Err(e) => panic(e),
         Result.Ok(r) => {
-            assert_eq(r.usage.measured, 0);
-            assert_eq(r.usage.requests, 1);
+            assert(!r.usage.measured);
+            assert_eq(usage.of(r.usage).requests, 1);
+            assert_eq(usage.of(r.usage).estimated, 1);
         },
     }
     match (anthropic.parse_reply(
         `{"type":"message","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":0,"output_tokens":0}}`
     )) {
         Result.Err(e) => panic(e),
-        Result.Ok(r) => assert_eq(r.usage.measured, 0),
+        Result.Ok(r) => assert(!r.usage.measured),
     }
 }
 
@@ -585,7 +596,7 @@ fn a_streamed_openai_answer_is_assembled_from_its_chunks() {
     assert_eq(reply.stop_reason, "tool_calls");
     assert_eq(reply.usage.input_tokens, 30);
     assert_eq(reply.usage.output_tokens, 7);
-    assert_eq(reply.usage.measured, 1);
+    assert(reply.usage.measured);
     assert_eq(reply.model, "m");
 }
 
@@ -647,7 +658,12 @@ fn a_streamed_anthropic_answer_keeps_its_blocks() {
     // Lo que se reenvía lleva el bloque de razonamiento con su firma.
     assert(reply.message.raw.contains("sig123"));
     assert(reply.message.raw.contains("thinking"));
-    let replay = anthropic.build_body(base_config("anthropic"), [], [reply.message]);
+    let replay = anthropic.build_body(
+        bridge.config_of(base_config("anthropic"), 1),
+        bridge.tools_of([]),
+        [reply.message],
+        false
+    );
     assert(replay.contains("\"signature\":\"sig123\""));
 }
 
@@ -703,8 +719,7 @@ fn paths_resolve_against_the_workspace() {
     // esto contra lo que se compara todo lo demás.
     assert(paths.root().starts_with("/"));
     let reg = tools.registry(false);
-    assert(tools
-        .execute(reg, no_servers(), "read_file", `{"path":"ray.toml"}`)
+    assert(tools.execute(reg, no_servers(), "read_file", `{"path":"ray.toml"}`)
         .contains("raycode"));
 }
 
@@ -872,12 +887,10 @@ fn search_finds_where_things_are() {
     assert(out.contains("src/permissions.ray:"));
     // Y lo que no está, se dice sin rodeos. (Se busca en `src`: este archivo es parte del
     // árbol, y una búsqueda de algo que solo aparece aquí se encontraría a sí misma.)
-    assert(tools
-        .execute(reg, no_servers(), "search", `{"query":"qqxzv absent token","path":"src"}`)
+    assert(tools.execute(reg, no_servers(), "search", `{"query":"qqxzv absent token","path":"src"}`)
         .contains("no match"));
     // Una expresión regular rota se rechaza donde se escribe, no se manda a buscar.
-    assert(tools
-        .execute(reg, no_servers(), "search", `{"query":"[unclosed","is_regex":true}`)
+    assert(tools.execute(reg, no_servers(), "search", `{"query":"[unclosed","is_regex":true}`)
         .contains("valid regular expression"));
 }
 
@@ -933,7 +946,12 @@ fn the_mode_comes_from_the_flags_and_reaches_the_prompt() {
 fn the_anthropic_body_marks_what_can_be_cached() {
     let c = base_config("anthropic");
     let reg = tools.registry(true);
-    let body = anthropic.build_body(c, reg, [message.user("hello")]);
+    let body = anthropic.build_body(
+        bridge.config_of(c, 1),
+        bridge.tools_of(reg),
+        [message.user("hello")],
+        false
+    );
     // El prompt de sistema viaja como LISTA de bloques, no como cadena suelta: es lo que
     // permite marcarlo. (`json.stringify` ordena las claves, así que se mira la forma.)
     assert(body.contains(`"system":[{`));
@@ -955,7 +973,12 @@ fn the_anthropic_body_marks_what_can_be_cached() {
     }
     assert_eq(marks, 2);
     // Sin herramientas, solo la del prompt.
-    let bare = anthropic.build_body(c, [], [message.user("hello")]);
+    let bare = anthropic.build_body(
+        bridge.config_of(c, 1),
+        bridge.tools_of([]),
+        [message.user("hello")],
+        false
+    );
     assert(bare.contains("cache_control"));
     assert(!bare.contains("\"tools\""));
 }
@@ -1053,13 +1076,19 @@ fn the_output_ceiling_goes_under_the_name_the_endpoint_wants() {
     // Un servidor compatible cualquiera: el nombre de toda la vida.
     let local = base_config("llama");
     assert_eq(local.max_tokens_field, config.MAX_TOKENS);
-    assert(openai.build_body(local, [], [message.user("hi")]).contains(`"max_tokens"`));
+    assert(openai.build_body(bridge.config_of(local, 1), bridge.tools_of([]), [message.user("hi")], false)
+        .contains(`"max_tokens"`));
     // OpenAI mismo: el nombre que quieren sus modelos nuevos. Se decide con la URL final,
     // no con el perfil.
     match (config.load(["-p", "openai", "-m", "gpt-5"])) {
         Result.Ok(c) => {
             assert_eq(c.max_tokens_field, config.MAX_COMPLETION_TOKENS);
-            let body = openai.build_body(c, [], [message.user("hi")]);
+            let body = openai.build_body(
+                bridge.config_of(c, 1),
+                bridge.tools_of([]),
+                [message.user("hi")],
+                false
+            );
             assert(body.contains(`"max_completion_tokens"`));
             assert(!body.contains(`"max_tokens"`));
         },
@@ -1071,8 +1100,7 @@ fn the_output_ceiling_goes_under_the_name_the_endpoint_wants() {
 fn a_provider_error_is_told_in_words() {
     // El mensaje del proveedor dice más que cualquier suposición, y es lo que se enseña.
     let refused = `{"error":{"message":"Incorrect API key provided: sk-xxx"}}`;
-    assert(client
-        .explain_status(401, refused, "https://api.openai.com/v1/chat/completions", "gpt-5")
+    assert(client.explain_status(401, refused, "https://api.openai.com/v1/chat/completions", "gpt-5")
         .starts_with("the key was refused: Incorrect API key"));
     // Sin mensaje, se dice qué mirar.
     assert(client.explain_status(403, "", "https://x.test", "").contains("/key"));
@@ -1226,7 +1254,10 @@ fn a_complaint_about_a_parameter_fixes_the_request() {
         ) != ""
     );
     assert(c.temperature < 0.0);
-    assert(!openai.build_body(c, [], [message.user("hi")]).contains(`"temperature"`));
+    assert(
+        !openai.build_body(bridge.config_of(c, 1), bridge.tools_of([]), [message.user("hi")], false)
+            .contains(`"temperature"`)
+    );
     // Y una queja que no es sobre un parámetro no toca nada.
     assert_eq(client.adapt_to(c, "HTTP 500 from the provider"), "");
 }
@@ -1425,18 +1456,19 @@ fn mcp_config_takes_comments_and_trailing_commas() {
 
 @test
 fn mcp_handshake_and_requests_are_json_lines() {
-    let lines = mcp.handshake().trim().split("\n");
-    assert_eq(lines.len(), 2);
-    assert(lines[0].contains("\"method\":\"initialize\""));
-    assert(lines[0].contains("\"id\":1"));
-    assert(lines[0].contains(mcp.PROTOCOL_VERSION));
-    assert(lines[1].contains("notifications/initialized"));
-    assert(!lines[1].contains("\"id\""));
+    // Las líneas las escribe el paquete `mcp`; aquí se comprueba lo que raycode le pide.
+    let hello = protocol.initialize("raycode", config.VERSION);
+    assert(hello.contains("\"method\":\"initialize\""));
+    assert(hello.contains("\"id\":1"));
+    assert(hello.contains(protocol.PROTOCOL_VERSION));
+    assert(hello.contains("raycode"));
+    let done = protocol.notification("notifications/initialized");
+    assert(!done.contains("\"id\""));
     let params = match (json.parse(`{"name":"ray_fmt","arguments":{"code":"fn main() {}"}}`)) {
         Result.Ok(j) => j,
         Result.Err(e) => panic(e),
     };
-    let line = mcp.request(7, "tools/call", params);
+    let line = protocol.request(7, "tools/call", params);
     assert(!line.contains("\n"));
     assert(line.contains("\"id\":7"));
     assert(line.contains("\"name\":\"ray_fmt\""));
@@ -1445,17 +1477,20 @@ fn mcp_handshake_and_requests_are_json_lines() {
 @test
 fn mcp_pick_selects_the_reply_by_id_and_skips_noise() {
     let output = "starting up\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n";
-    match (mcp.pick(output, 2)) {
-        Option.Some(j) => match (json.member(j, "result")) {
-            Option.Some(_) => { },
-            Option.None => panic("expected a result"),
-        },
-        Option.None => panic("expected the reply with id 2"),
+    var found: [Result<json.Json, string>] = [];
+    var stray = 0;
+    for line in output.split("\n") {
+        match (protocol.reply_with_id(line, 2)) {
+            Option.Some(r) => found.push(r),
+            Option.None => { },
+        }
+        if (protocol.reply_with_id(line, 7).is_some()) {
+            stray = stray + 1;
+        }
     }
-    match (mcp.pick(output, 7)) {
-        Option.Some(_) => panic("expected None"),
-        Option.None => { },
-    }
+    assert_eq(found.len(), 1);
+    assert(found[0].is_ok());
+    assert_eq(stray, 0);
 }
 
 @test
@@ -1567,12 +1602,18 @@ fn mcp_remote_tools_enter_the_catalogue_and_dispatch() {
     c.mcp_instructions = block;
     assert(config.system_prompt(c).starts_with(c.system));
     assert(config.system_prompt(c).contains("llms.txt"));
-    let body = openai.build_body(c, catalogue, [message.user("hi")]);
+    let body = openai.build_body(
+        bridge.config_of(c, 1),
+        bridge.tools_of(catalogue),
+        [message.user("hi")],
+        false
+    );
     assert(body.contains("llms.txt"));
     let anthropic_body = anthropic.build_body(
-        base_config("anthropic"),
-        catalogue,
-        [message.user("hi")]
+        bridge.config_of(base_config("anthropic"), 1),
+        bridge.tools_of(catalogue),
+        [message.user("hi")],
+        false
     );
     assert(!anthropic_body.contains("Instructions from the MCP server"));
     // El catálogo son las herramientas del servidor más `read_resource` para sus recursos.

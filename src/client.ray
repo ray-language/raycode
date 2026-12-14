@@ -1,5 +1,6 @@
-// El transporte: una petición HTTP por turno, cronometrada, con el cuerpo y las cabeceras
-// que dicte el protocolo del perfil. También interroga al endpoint sobre el modelo actual
+// El transporte: una petición por paso. Anthropic y Chat Completions van por el paquete `llm`
+// (reintentos, streaming, la corrección de parámetros que el proveedor rechaza); la API
+// Responses, que `llm` no habla, sigue aquí con su propio adaptador. También interroga al endpoint sobre el modelo actual
 // para el banner (`/props` de llama.cpp, `/v1/models` de OpenAI, `/v1/models/{id}` de
 // Anthropic); si no contesta, el harness sigue con lo que dice la configuración.
 import net/http;
@@ -9,10 +10,10 @@ import std/time;
 from std/json import Json;
 from src/config import Config, Api;
 import src/config;
-from src/message import Message, Reply;
+from llm/message import Message, Reply;
+import llm/llm;
 from src/tools import Tool;
-import src/anthropic;
-import src/openai;
+import src/bridge;
 import src/responses;
 
 /// What the endpoint says about the model actually loaded behind it.
@@ -32,33 +33,27 @@ fn root_url(c: Config) -> string {
 }
 
 fn headers_of(c: Config) -> Map<string, string> {
-    match (c.api) {
-        Api.Anthropic => anthropic.headers(c),
-        Api.OpenAI => openai.headers(c),
-        Api.Responses => responses.headers(c),
-    }
+    responses.headers(c)
 }
 
 fn body_of(c: Config, tools: [Tool], history: [Message]) -> string {
-    match (c.api) {
-        Api.Anthropic => anthropic.build_body(c, tools, history),
-        Api.OpenAI => openai.build_body(c, tools, history),
-        Api.Responses => responses.build_body(c, tools, history),
-    }
+    responses.build_body(c, tools, history)
 }
 
 fn parse_of(c: Config, body: string) -> Result<Reply, string> {
-    match (c.api) {
-        Api.Anthropic => anthropic.parse_reply(body),
-        Api.OpenAI => openai.parse_reply(body),
-        Api.Responses => responses.parse_reply(body),
-    }
+    responses.parse_reply(body)
 }
 
 /// One completion round-trip: builds the request for the configured protocol, times it,
 /// and returns the canonical reply with the measured latency already in its usage.
 /// A non-2xx status comes back as an Err carrying the status and the body.
 pub fn send(c: Config, tools: [Tool], history: [Message]) -> Result<Reply, string> {
+    if (bridge.dialect_of(c) != "") {
+        let l = bridge.config_of(c, MAX_ATTEMPTS);
+        let sent = llm.send(l, bridge.tools_of(tools), history);
+        bridge.learn(c, l);
+        return sent.map(fn(r: Reply) -> Reply { finish(c, r, history) });
+    }
     var attempt = 1;
     while (true) {
         let outcome = send_once(c, tools, history);
@@ -353,15 +348,31 @@ fn send_once(c: Config, tools: [Tool], history: [Message]) -> Result<Reply, stri
     // Hay endpoints que no devuelven `usage` (o lo devuelven nulo). Antes que enseñar
     // ceros —que se leen como "no gastó nada"— se cuenta en local y se marca como
     // estimación: ~4 caracteres por token, la regla de bolsillo para texto latino.
-    if (reply.usage.measured == 0) {
+    if (!reply.usage.measured) {
         reply.usage.input_tokens = estimate_tokens(body);
         reply.usage.output_tokens = estimate_tokens(produced_text(reply.message));
-        reply.usage.estimated = 1;
     }
     if (reply.model.trim() == "") {
         reply.model = c.model;
     }
     Result.Ok(reply)
+}
+
+// Lo que el harness completa en una respuesta de `llm`: el modelo, si el endpoint no lo dijo,
+// y una estimación de los tokens si no los contó (marcada: `usage.measured` sigue en falso).
+fn finish(c: Config, r: Reply, history: [Message]) -> Reply {
+    if (r.model.trim() == "") {
+        r.model = c.model;
+    }
+    if (!r.usage.measured) {
+        var sent = config.system_prompt(c);
+        for m in history {
+            sent = sent + produced_text(m);
+        }
+        r.usage.input_tokens = estimate_tokens(sent);
+        r.usage.output_tokens = estimate_tokens(produced_text(r.message));
+    }
+    r
 }
 
 // ~4 caracteres por token, redondeando hacia arriba.
@@ -378,15 +389,6 @@ fn produced_text(m: Message) -> string {
     all
 }
 
-// El cuerpo con `stream: true` según el protocolo.
-fn stream_body_of(c: Config, tools: [Tool], history: [Message]) -> string {
-    match (c.api) {
-        Api.Anthropic => anthropic.build_stream_body(c, tools, history),
-        Api.OpenAI => openai.build_stream_body(c, tools, history),
-        Api.Responses => responses.build_stream_body(c, tools, history),
-    }
-}
-
 /// One streamed round-trip: the answer is painted through `paint` as it arrives, piece by
 /// piece, and the assembled `Reply` comes back exactly as the non-streaming path would
 /// deliver it — same tool calls, same usage, same stop reason.
@@ -400,6 +402,12 @@ pub fn send_stream(
     history: [Message],
     paint: fn(string) -> unit
 ) -> Result<Reply, string> {
+    if (bridge.dialect_of(c) != "") {
+        let l = bridge.config_of(c, MAX_ATTEMPTS);
+        let sent = llm.send_stream(l, bridge.tools_of(tools), history, paint);
+        bridge.learn(c, l);
+        return sent.map(fn(r: Reply) -> Reply { finish(c, r, history) });
+    }
     var attempt = 1;
     while (true) {
         // Solo se reintenta mientras no se haya pintado nada: un fallo a mitad de respuesta
@@ -435,7 +443,7 @@ fn send_stream_once(
     paint: fn(string) -> unit
 ) -> Result<Reply, string> {
     let url = config.chat_url(c);
-    let body = stream_body_of(c, tools, history);
+    let body = responses.build_stream_body(c, tools, history);
     if (c.verbose) {
         eprint("→ POST ${url} (stream, ${body.len()} chars)");
     }
@@ -445,20 +453,15 @@ fn send_stream_once(
         let detail = drain(stream);
         return Result.Err(rate_limited(c, stream.status, url, stream.headers, detail));
     }
-    var reply = match (c.api) {
-        Api.Anthropic => stream_anthropic(stream, paint),
-        Api.OpenAI => stream_openai(stream, paint),
-        Api.Responses => stream_responses(stream, paint),
-    }?;
+    var reply = stream_responses(stream, paint)?;
     http.stream_close(stream);
     reply.usage.latency_ms = time.monotonic() - started;
     if (reply.model.trim() == "") {
         reply.model = c.model;
     }
-    if (reply.usage.measured == 0) {
+    if (!reply.usage.measured) {
         reply.usage.input_tokens = estimate_tokens(body);
         reply.usage.output_tokens = estimate_tokens(produced_text(reply.message));
-        reply.usage.estimated = 1;
     }
     Result.Ok(reply)
 }
@@ -525,100 +528,6 @@ fn stream_responses(stream: http.Stream, paint: fn(string) -> unit) -> Result<Re
         return Result.Ok(reply);
     }
     Result.Ok(responses.assembled(a))
-}
-
-fn stream_openai(stream: http.Stream, paint: fn(string) -> unit) -> Result<Reply, string> {
-    let a = openai.assembly();
-    var acc: bytes = b"";
-    // Copia entera del cuerpo: si el endpoint IGNORA `stream: true` y contesta un JSON
-    // normal, no habrá ni un evento que decodificar y hay que leerlo como respuesta suelta
-    // en vez de devolver una respuesta en blanco.
-    var whole: bytes = b"";
-    var events = 0;
-    while (true) {
-        while (true) {
-            match (sse.decode(acc)) {
-                Option.Some(decoded) => {
-                    acc = acc.sub_bytes(decoded.1, acc.len());
-                    events = events + 1;
-                    let piece = openai.absorb(a, decoded.0.data);
-                    if (piece != "") {
-                        paint(piece);
-                    }
-                },
-                Option.None => break,
-            }
-        }
-        match (http.stream_read(stream)) {
-            Result.Ok(chunk) => match (chunk) {
-                Option.Some(part) => {
-                    acc = acc + part;
-                    whole = whole + part;
-                },
-                Option.None => break,
-            },
-            Result.Err(e) => {
-                return Result.Err("error reading the stream: ${e}");
-            },
-        }
-    }
-    if (events == 0) {
-        let body = from_utf8(whole)?;
-        let reply = openai.parse_reply(body)?;
-        // El texto no se pintó por trozos (no los hubo): se pinta ahora, de una vez.
-        if (reply.message.text != "") {
-            paint(reply.message.text);
-        }
-        return Result.Ok(reply);
-    }
-    Result.Ok(openai.assembled(a))
-}
-
-fn stream_anthropic(stream: http.Stream, paint: fn(string) -> unit) -> Result<Reply, string> {
-    let a = anthropic.assembly();
-    var acc: bytes = b"";
-    // Copia entera del cuerpo: si el endpoint IGNORA `stream: true` y contesta un JSON
-    // normal, no habrá ni un evento que decodificar y hay que leerlo como respuesta suelta
-    // en vez de devolver una respuesta en blanco.
-    var whole: bytes = b"";
-    var events = 0;
-    while (true) {
-        while (true) {
-            match (sse.decode(acc)) {
-                Option.Some(decoded) => {
-                    acc = acc.sub_bytes(decoded.1, acc.len());
-                    events = events + 1;
-                    let piece = anthropic.absorb(a, decoded.0.data);
-                    if (piece != "") {
-                        paint(piece);
-                    }
-                },
-                Option.None => break,
-            }
-        }
-        match (http.stream_read(stream)) {
-            Result.Ok(chunk) => match (chunk) {
-                Option.Some(part) => {
-                    acc = acc + part;
-                    whole = whole + part;
-                },
-                Option.None => break,
-            },
-            Result.Err(e) => {
-                return Result.Err("error reading the stream: ${e}");
-            },
-        }
-    }
-    if (events == 0) {
-        let body = from_utf8(whole)?;
-        let reply = anthropic.parse_reply(body)?;
-        // El texto no se pintó por trozos (no los hubo): se pinta ahora, de una vez.
-        if (reply.message.text != "") {
-            paint(reply.message.text);
-        }
-        return Result.Ok(reply);
-    }
-    Result.Ok(anthropic.assembled(a))
 }
 
 // Un fragmento del cuerpo para los mensajes de error: lo bastante para diagnosticar.

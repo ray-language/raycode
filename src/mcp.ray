@@ -1,34 +1,24 @@
-// Cliente MCP (Model Context Protocol) por stdio. Las herramientas de un servidor MCP
-// entran en el catálogo que raycode ofrece al modelo, junto a `read_file` y compañía,
-// sin que el bucle del agente distinga unas de otras.
+// Cliente MCP (Model Context Protocol). Las herramientas de un servidor MCP entran en el
+// catálogo que raycode ofrece al modelo, junto a `read_file` y compañía, sin que el bucle del
+// agente distinga unas de otras.
 //
-// Transporte: UNA SESIÓN POR SERVIDOR. Cada servidor se lanza una vez, con su stdin abierto
-// (`stdin_pipe`), y vive lo que la sesión: el apretón de manos se hace al arrancar y cada
-// petición es una línea JSON-RPC que espera su respuesta por `id`. El proceso lo posee UNA
-// fibra —el actor— y el resto del harness le habla por canal: la sesión se copia a la
-// fibra que atiende cada paso, y un handle de proceso no puede copiarse, pero un canal sí
-// sigue apuntando al mismo actor desde cualquier copia. Un servidor que muere o se cuelga
-// se mata, se informa del error, y se relanza en la siguiente petición.
-//
-// El otro transporte es HTTP ("Streamable HTTP" del protocolo): cada petición es un POST
-// con la línea JSON-RPC, y la respuesta llega como JSON o como flujo SSE con el evento que
-// lleva la misma `id`. La sesión la identifica la cabecera `Mcp-Session-Id` que devuelve
-// el `initialize`; un 404 con ella es "sesión caducada" y se vuelve a inicializar. Mismo
-// actor, mismo canal: para el resto del harness no hay diferencia.
+// El transporte (stdio y Streamable HTTP, una sesión por servidor que posee una fibra, el
+// relanzamiento de un servidor caído y la sesión HTTP caducada) es el del paquete `mcp`, que
+// salió de aquí. Lo que queda en raycode es lo suyo: el `mcp.json` (el mismo sobre
+// `mcpServers` que Claude Code), el estado de cada servidor para el banner y `/mcp`, y los
+// nombres `mcp__<servidor>__<herramienta>` del catálogo.
 import std/json;
-import std/process;
-import std/time;
 import std/fs;
 import src/ui;
 import src/config;
-import net/http;
-import net/sse;
+import mcp/mcp as session;
+import mcp/protocol;
 from std/json import Json;
 
 /// One MCP server as configured, plus what discovery learned about it. `note` keeps
 /// the last error (empty when healthy), `tool_count` what the catalogue holds,
-/// `instructions` the system-prompt text the server declared in `initialize`, and `link`
-/// the channel to the fiber that owns its process (`running` says whether it is up).
+/// `instructions` the system-prompt text the server declared in `initialize`, and `live`
+/// the open session of the `mcp` package (empty when it is not running).
 pub struct Server {
     name: string,
     command: string,
@@ -42,7 +32,7 @@ pub struct Server {
     tool_count: int,
     instructions: string,
     resources: [Resource],
-    link: Channel<Request>,
+    live: [session.Session],
     running: bool,
 }
 
@@ -52,12 +42,6 @@ pub struct Resource {
     name: string,
     description: string,
     mime: string,
-}
-
-/// What the harness sends to a server's actor: a request to forward, or the order to stop.
-pub enum Request {
-    Ask(string, Json, int, Channel<Result<Answer, string>>),
-    Stop(Channel<int>),
 }
 
 /// A server's reply: the `result` of the request, plus the instructions it declared when
@@ -80,20 +64,11 @@ pub struct RemoteTool {
     read_only: bool,
 }
 
-/// The wire version this client speaks.
-pub const PROTOCOL_VERSION: string = "2024-11-05";
-
-/// How long `tools/list` may take per server before the server is marked unavailable.
+/// How long a server is given to start and answer its first requests.
 pub const DISCOVER_TIMEOUT_MS: int = 5000;
 
 /// How long one `tools/call` may take before the server process is killed.
 pub const CALL_TIMEOUT_MS: int = 60000;
-
-// La `id` del `initialize`; las peticiones siguientes cuentan desde la 2.
-const HELLO_ID: int = 1;
-
-// Cuánto se espera a que un servidor termine por las buenas tras cerrarle stdin.
-const STOP_GRACE_MS: int = 2000;
 
 const NAME_PREFIX: string = "mcp__";
 
@@ -267,7 +242,6 @@ fn parse_server(name: string, spec: Json) -> Result<Server, string> {
         Option.Some(d) => d,
         Option.None => false,
     };
-    let link: Channel<Request> = Channel.new();
     Result.Ok(
         Server {
             name: name,
@@ -282,7 +256,7 @@ fn parse_server(name: string, spec: Json) -> Result<Server, string> {
             tool_count: 0,
             instructions: "",
             resources: [],
-            link: link,
+            live: [],
             running: false
         }
     )
@@ -334,756 +308,82 @@ pub fn load(explicit: string) -> Result<[Server], string> {
 
 /// The two lines that open a session: `initialize` (id 1) and the `initialized`
 /// notification.
-pub fn handshake() -> string {
-    let hello = request(
-        HELLO_ID,
-        "initialize",
-        obj(
-            ["protocolVersion", "capabilities", "clientInfo"],
-            [
-                jstr(PROTOCOL_VERSION),
-                empty_object(),
-                obj(["name", "version"], [jstr("raycode"), jstr(config.VERSION)])
-            ]
-        )
-    );
-    let ready = json.stringify(
-        obj(["jsonrpc", "method"], [jstr("2.0"), jstr("notifications/initialized")])
-    );
-    hello + "\n" + ready + "\n"
-}
 
-/// One request line (no trailing newline).
-pub fn request(id: int, method: string, params: Json) -> string {
-    json.stringify(
-        obj(
-            ["jsonrpc", "id", "method", "params"],
-            [jstr("2.0"), Json.JNum(id as float), jstr(method), params]
-        )
-    )
-}
+// ---------------------------------------------------------------- el protocolo
 
-/// The reply line whose `id` is `id`, out of everything the server wrote to stdout.
-/// Lines that are not JSON (a stray log) are skipped.
-pub fn pick(output: string, id: int) -> Option<Json> {
-    for line in output.split("\n") {
-        if (line.trim() != "") {
-            match (json.parse(line.trim())) {
-                Result.Ok(j) => match (json.get_int(j, "id")) {
-                    Option.Some(found) => {
-                        if (found == id) {
-                            return Option.Some(j);
-                        }
-                    },
-                    Option.None => { },
-                },
-                Result.Err(_) => { },
-            }
-        }
-    }
-    Option.None
-}
-
-// El `result` de una respuesta, o el `error` del protocolo como Err.
-fn result_of(reply: Json) -> Result<Json, string> {
-    match (json.member(reply, "error")) {
-        Option.Some(e) => {
-            let text = match (json.get_string(e, "message")) {
-                Option.Some(m) => m,
-                Option.None => json.stringify(e),
-            };
-            let code = match (json.get_int(e, "code")) {
-                Option.Some(c) => " (code ${c})",
-                Option.None => "",
-            };
-            Result.Err("the server answered an error: ${text}${code}")
-        },
-        Option.None => match (json.member(reply, "result")) {
-            Option.Some(r) => Result.Ok(r),
-            Option.None => Result.Err("the reply has neither \"result\" nor \"error\""),
-        },
+// Lo que dice el paquete, en los tipos de raycode.
+fn remote_of(t: protocol.Tool) -> RemoteTool {
+    RemoteTool {
+        name: t.name,
+        description: t.description,
+        schema: t.schema,
+        read_only: t.read_only
     }
 }
 
-/// The text of a `tools/call` result: its `content` blocks joined, text ones verbatim and
-/// the rest summarised (`[image 12 KiB]`). `isError: true` comes back as Err so it takes
-/// the same "error to the model, never a panic" path the builtins use.
-pub fn flatten(result: Json) -> Result<string, string> {
-    var parts: [string] = [];
-    match (json.get_array(result, "content")) {
-        Option.Some(blocks) => {
-            for block in blocks {
-                let kind = match (json.get_string(block, "type")) {
-                    Option.Some(t) => t,
-                    Option.None => "unknown",
-                };
-                if (kind == "text") {
-                    match (json.get_string(block, "text")) {
-                        Option.Some(t) => parts.push(t),
-                        Option.None => { },
-                    }
-                } else {
-                    let size = match (json.get_string(block, "data")) {
-                        Option.Some(d) => " ${d.len() * 3 / 4 / 1024} KiB",
-                        Option.None => "",
-                    };
-                    parts.push("[${kind}${size}]");
-                }
-            }
-        },
-        Option.None => match (json.member(result, "structuredContent")) {
-            Option.Some(s) => parts.push(json.stringify(s)),
-            Option.None => { },
-        },
-    }
-    let text = parts.join("\n");
-    let failed = match (json.get_bool(result, "isError")) {
-        Option.Some(f) => f,
-        Option.None => false,
-    };
-    if (failed) {
-        Result.Err(if (text.trim() == "") { "the tool reported an error" } else { text })
-    } else {
-        Result.Ok(text)
-    }
+fn resource_of(r: protocol.Resource) -> Resource {
+    Resource { uri: r.uri, name: r.name, description: r.description, mime: r.mime }
 }
 
-/// The resources a `resources/list` result declares.
-pub fn parse_resources(result: Json) -> Result<[Resource], string> {
-    let items = match (json.get_array(result, "resources")) {
-        Option.Some(r) => r,
-        Option.None => {
-            return Result.Err("the reply to resources/list has no \"resources\" list");
-        },
-    };
-    var resources: [Resource] = [];
-    for item in items {
-        let uri = match (json.get_string(item, "uri")) {
-            Option.Some(u) => u,
-            Option.None => {
-                return Result.Err("a resource in resources/list has no uri");
-            },
-        };
-        let text_of = fn(key: string) -> string {
-            match (json.get_string(item, key)) {
-                Option.Some(v) => v,
-                Option.None => "",
-            }
-        };
-        resources.push(
-            Resource {
-                uri: uri,
-                name: text_of("name"),
-                description: text_of("description"),
-                mime: text_of("mimeType")
-            }
-        );
-    }
-    Result.Ok(resources)
-}
-
-/// The text of a `resources/read` result: its `contents` joined, text entries verbatim
-/// and binary ones summarised (`[blob 12 KiB image/png]`).
-pub fn flatten_contents(result: Json) -> Result<string, string> {
-    let entries = match (json.get_array(result, "contents")) {
-        Option.Some(c) => c,
-        Option.None => {
-            return Result.Err("the reply to resources/read has no \"contents\" list");
-        },
-    };
-    var parts: [string] = [];
-    for entry in entries {
-        match (json.get_string(entry, "text")) {
-            Option.Some(text) => parts.push(text),
-            Option.None => match (json.get_string(entry, "blob")) {
-                Option.Some(blob) => {
-                    let mime = match (json.get_string(entry, "mimeType")) {
-                        Option.Some(m) => " " + m,
-                        Option.None => "",
-                    };
-                    parts.push("[blob ${blob.len() * 3 / 4 / 1024} KiB${mime}]");
-                },
-                Option.None => { },
-            },
-        }
-    }
-    Result.Ok(parts.join("\n"))
-}
-
-/// The tools a `tools/list` result declares. A tool without a schema gets an empty
-/// object schema, which every provider accepts.
+/// The tools of a `tools/list` result.
 pub fn parse_tools(result: Json) -> Result<[RemoteTool], string> {
-    let items = match (json.get_array(result, "tools")) {
-        Option.Some(t) => t,
-        Option.None => {
-            return Result.Err("the reply to tools/list has no \"tools\" list");
-        },
-    };
-    var tools: [RemoteTool] = [];
-    for item in items {
-        let name = match (json.get_string(item, "name")) {
-            Option.Some(n) => n,
-            Option.None => {
-                return Result.Err("a tool in tools/list has no name");
-            },
-        };
-        let description = match (json.get_string(item, "description")) {
-            Option.Some(d) => d,
-            Option.None => "",
-        };
-        let schema = match (json.member(item, "inputSchema")) {
-            Option.Some(s) => s,
-            Option.None => obj(["type", "properties"], [jstr("object"), empty_object()]),
-        };
-        tools.push(
-            RemoteTool {
-                name: name,
-                description: description,
-                schema: schema,
-                read_only: read_only_hint(item)
-            }
-        );
-    }
-    Result.Ok(tools)
+    Result.Ok(protocol.parse_tools(result)?.map(remote_of))
 }
 
-// Lo que el servidor declara en `annotations.readOnlyHint`. Ausente = no.
-fn read_only_hint(item: Json) -> bool {
-    match (json.member(item, "annotations")) {
-        Option.Some(a) => match (json.get_bool(a, "readOnlyHint")) {
-            Option.Some(v) => v,
-            Option.None => false,
-        },
-        Option.None => false,
-    }
+/// The resources of a `resources/list` result.
+pub fn parse_resources(result: Json) -> Result<[Resource], string> {
+    Result.Ok(protocol.parse_resources(result)?.map(resource_of))
 }
 
-// ---------------------------------------------------------------- transporte
-
-// El proceso vivo, propiedad exclusiva del actor: el handle, lo leído y aún no consumido
-// de su stdout, la siguiente `id` y lo que declaró al inicializarse.
-struct Live {
-    proc: process.Proc,
-    pending: bytes,
-    next_id: int,
-    instructions: string,
-    dead: bool,
+/// A `tools/call` result as text; `isError` is an Err with the text.
+pub fn flatten(result: Json) -> Result<string, string> {
+    protocol.call_text(result)
 }
 
-// Deja pasar stderr sin guardarlo: si nadie lo lee, el canal acotado se llena y el
-// servidor se bloquea escribiendo un log.
-fn discard(channel: Channel<bytes>) {
-    while (recv(channel).is_some()) { }
+/// A `resources/read` result as text.
+pub fn flatten_contents(result: Json) -> Result<string, string> {
+    protocol.resource_text(result)
 }
 
-fn exit_label(code: process.Exit) -> string {
-    match (code) {
-        process.Exit.Code(c) => "exit ${c}",
-        process.Exit.Signal(sig) => "signal ${sig}",
-    }
-}
+// ---------------------------------------------------------------- la sesión
 
-// La siguiente línea completa del búfer, si la hay. Un trozo puede partir un carácter:
-// entonces se espera al siguiente en vez de decodificar a medias.
-fn take_line(live: Live) -> Option<string> {
-    match (from_utf8(live.pending)) {
-        Result.Err(_) => Option.None,
-        Result.Ok(text) => match (text.index_of("\n")) {
-            Option.None => Option.None,
-            Option.Some(i) => {
-                live.pending = text.substring(i + 1, text.len()).to_bytes();
-                Option.Some(text.substring(0, i))
-            },
-        },
-    }
-}
-
-// Mata el proceso y lo da por muerto: la siguiente petición lo relanza.
-fn bury(live: Live) {
-    live.proc.kill(true);
-    live.proc.wait();
-    live.dead = true;
-}
-
-// Espera la respuesta con `id`, saltando lo que no sea (notificaciones, logs). Un plazo
-// vencido o un EOF matan la sesión: el error dice cuál de los dos.
-fn await_reply(live: Live, id: int, timeout_ms: int) -> Result<Json, string> {
-    let deadline = time.monotonic() + timeout_ms;
-    while (true) {
-        while (true) {
-            match (take_line(live)) {
-                Option.None => break,
-                Option.Some(line) => {
-                    if (line.trim() != "") {
-                        match (json.parse(line.trim())) {
-                            Result.Err(_) => { },
-                            Result.Ok(reply) => match (json.get_int(reply, "id")) {
-                                Option.Some(found) => {
-                                    if (found == id) {
-                                        return result_of(reply);
-                                    }
-                                },
-                                Option.None => { },
-                            },
-                        }
-                    }
-                },
-            }
-        }
-        let remaining = deadline - time.monotonic();
-        if (remaining <= 0) {
-            bury(live);
-            return Result.Err("no reply after ${timeout_ms}ms; the server was killed");
-        }
-        match (select_timeout([live.proc.out], remaining)) {
-            Option.None => {
-                bury(live);
-                return Result.Err("no reply after ${timeout_ms}ms; the server was killed");
-            },
-            Option.Some(_) => match (recv(live.proc.out)) {
-                Option.Some(chunk) => {
-                    live.pending = live.pending + chunk;
-                },
-                Option.None => {
-                    let status = exit_label(live.proc.wait());
-                    live.dead = true;
-                    return Result.Err("the server exited (${status}) before answering");
-                },
-            },
-        }
-    }
-}
-
-// Escribe una línea al stdin del servidor. `write` aparca la fibra si el pipe se llena
-// (contrapresión real) y devuelve Err si el servidor cerró su stdin o murió.
-fn write_line(live: Live, text: string) -> Result<int, string> {
-    match (live.proc.write((text + "\n").to_bytes())) {
-        Result.Ok(n) => Result.Ok(n),
-        Result.Err(e) => {
-            live.dead = true;
-            Result.Err("cannot write to the server (${e})")
-        },
-    }
-}
-
-// Lanza el proceso y hace el apretón de manos.
-fn launch(s: Server, timeout_ms: int) -> Result<Live, string> {
-    var command = process.cmd(s.command, s.args).stdin_pipe();
-    command = command.dir(
-        if (s.dir.trim() == "") { ui.workspace() } else { ui.resolve_path(s.dir) }
-    );
-    for k in s.env.keys() {
-        match (get(s.env, k)) {
-            Option.Some(v) => {
-                command = command.env(k, v);
-            },
-            Option.None => { },
-        }
-    }
-    let p = match (command.stream()) {
-        Result.Ok(proc) => proc,
-        Result.Err(e) => {
-            return Result.Err("cannot start '${s.command}': ${e}");
-        },
-    };
-    spawn(fn() {
-        discard(p.err);
-    });
-    let live = Live { proc: p, pending: b"", next_id: HELLO_ID + 1, instructions: "", dead: false };
-    let hello: Result<Json, string> = match (write_line(live, handshake().trim())) {
-        Result.Ok(_) => await_reply(live, HELLO_ID, timeout_ms),
-        Result.Err(e) => Result.Err(e),
-    };
-    match (hello) {
-        Result.Err(e) => {
-            if (!live.dead) {
-                bury(live);
-            }
-            Result.Err("initialize failed: ${e}")
-        },
-        Result.Ok(result) => {
-            live.instructions = match (json.get_string(result, "instructions")) {
-                Option.Some(text) => text.trim(),
-                Option.None => "",
-            };
-            Result.Ok(live)
-        },
-    }
-}
-
-// Una petición sobre la sesión viva.
-fn exchange(live: Live, method: string, params: Json, timeout_ms: int) -> Result<Answer, string> {
-    let id = live.next_id;
-    live.next_id = live.next_id + 1;
-    write_line(live, request(id, method, params))?;
-    let result = await_reply(live, id, timeout_ms)?;
-    Result.Ok(Answer { result: result, instructions: live.instructions })
-}
-
-// Cierra la sesión por las buenas (EOF en stdin) y, si el servidor no se va, a la fuerza.
-fn hang_up(live: Live) {
-    if (live.dead) {
-        return;
-    }
-    live.proc.close_stdin();
-    spawn(fn() {
-        time.sleep(STOP_GRACE_MS);
-        live.proc.kill(true);
-    });
-    live.proc.wait();
-    live.dead = true;
-}
-
-// El actor: la única fibra que toca el proceso. Atiende peticiones hasta que le mandan
-// parar; un servidor caído se relanza en la siguiente petición.
-fn serve(s: Server) {
-    var live: Option<Live> = Option.None;
-    while (true) {
-        match (recv(s.link)) {
-            Option.None => break,
-            Option.Some(req) => match (req) {
-                Request.Stop(ack) => {
-                    match (live) {
-                        Option.Some(l) => hang_up(l),
-                        Option.None => { },
-                    }
-                    live = Option.None;
-                    send(ack, 1);
-                    break;
-                },
-                Request.Ask(method, params, timeout_ms, reply) => {
-                    let ready: Result<Live, string> = match (live) {
-                        Option.Some(l) => Result.Ok(l),
-                        Option.None => launch(s, timeout_ms),
-                    };
-                    match (ready) {
-                        Result.Err(e) => {
-                            let failed: Result<Answer, string> = Result.Err(e);
-                            send(reply, failed);
-                        },
-                        Result.Ok(l) => {
-                            let outcome = exchange(l, method, params, timeout_ms);
-                            live = if (l.dead) { Option.None } else { Option.Some(l) };
-                            send(reply, outcome);
-                        },
-                    }
-                },
-            },
-        }
-    }
-}
-
-// ---------------------------------------------------------------- transporte HTTP
-
-// La sesión HTTP: la `id` que dio el servidor al inicializar (vacía si no usa sesiones),
-// la siguiente `id` de petición y las instrucciones declaradas.
-struct Web {
-    session_id: string,
-    next_id: int,
-    instructions: string,
-}
-
-// Cuánto cuerpo se guarda de una respuesta de error, para el mensaje.
-const MAX_ERROR_BODY: int = 512;
-
-// Cuánto se lee de un flujo SSE antes de rendirse buscando la respuesta.
-const MAX_STREAM_BYTES: int = 16777216;
-
-// Las cabeceras de cada POST: las del protocolo, la sesión si la hay, y las del usuario
-// (Authorization y similares) encima.
-fn http_headers(s: Server, session_id: string) -> Map<string, string> {
-    var h: Map<string, string> = Map.new();
-    h.insert("Content-Type", "application/json");
-    h.insert("Accept", "application/json, text/event-stream");
-    h.insert("MCP-Protocol-Version", PROTOCOL_VERSION);
-    if (session_id != "") {
-        h.insert("Mcp-Session-Id", session_id);
-    }
-    for k in s.headers.keys() {
-        match (get(s.headers, k)) {
-            Option.Some(v) => {
-                h.insert(k, v);
-            },
-            Option.None => { },
-        }
-    }
-    h
-}
-
-// Una cabecera de la respuesta, sin distinguir mayúsculas.
-fn header_of(headers: Map<string, string>, name: string) -> string {
-    match (get(headers, name.to_lower())) {
-        Option.Some(v) => v,
-        Option.None => match (get(headers, name)) {
-            Option.Some(v) => v,
-            Option.None => "",
-        },
-    }
-}
-
-// ¿Es esta línea la respuesta con `id`? Devuelve su `result` o el error del protocolo.
-fn reply_with_id(text: string, id: int) -> Option<Result<Json, string>> {
-    match (json.parse(text.trim())) {
-        Result.Err(_) => Option.None,
-        Result.Ok(reply) => match (json.get_int(reply, "id")) {
-            Option.Some(found) => if (found == id) {
-                Option.Some(result_of(reply))
-            } else {
-                Option.None
-            },
-            Option.None => Option.None,
-        },
-    }
-}
-
-// Lo que salió por un POST: el estado, las cabeceras y el `result` con `id` (JNull para
-// las notificaciones, que no tienen respuesta). Lee el cuerpo como JSON suelto o como
-// flujo SSE hasta dar con el evento que lleva la `id`, y cierra.
-struct Posted {
-    status: int,
-    headers: Map<string, string>,
-    result: Result<Json, string>,
-}
-
-fn post(
-    s: Server,
-    session_id: string,
-    line: string,
-    id: int,
-    timeout_ms: int
-) -> Result<Posted, string> {
-    let stream = match (http.stream_with(
-        "POST",
-        s.url,
-        line.to_bytes(),
-        http_headers(s, session_id),
-        timeout_ms
-    )) {
-        Result.Ok(st) => st,
-        Result.Err(e) => {
-            return Result.Err("cannot reach ${s.url}: ${e}");
-        },
-    };
-    let status = stream.status;
-    let headers = stream.headers;
-    let kind = header_of(headers, "content-type").to_lower();
-    var acc: bytes = b"";
-    var outcome: Result<Json, string> = Result.Err("the stream ended without a reply to id ${id}");
-    if (status == 202 || status == 204 || id < 0) {
-        // Una notificación aceptada, o una respuesta sin cuerpo que interese.
-        http.stream_close(stream);
-        return Result.Ok(
-            Posted { status: status, headers: headers, result: Result.Ok(Json.JNull) }
-        );
-    }
-    // Two loops to leave once the reply shows up: the chunk reader and the SSE decoder.
-    reading: while (true) {
-        match (http.stream_read(stream)) {
-            Result.Err(e) => {
-                outcome = Result.Err("reading the reply failed: ${e}");
-                break;
-            },
-            Result.Ok(chunk) => match (chunk) {
-                Option.None => break,
-                Option.Some(part) => {
-                    acc = acc + part;
-                    if (kind.contains("text/event-stream")) {
-                        // Un evento por vez; el que lleve la `id` es la respuesta.
-                        while (true) {
-                            match (sse.decode(acc)) {
-                                Option.None => break,
-                                Option.Some(decoded) => {
-                                    acc = acc.sub_bytes(decoded.1, acc.len());
-                                    match (reply_with_id(decoded.0.data, id)) {
-                                        Option.Some(found) => {
-                                            outcome = found;
-                                            break reading;
-                                        },
-                                        Option.None => { },
-                                    }
-                                },
-                            }
-                        }
-                    }
-                    if (acc.len() > MAX_STREAM_BYTES) {
-                        outcome = Result.Err("the reply exceeds ${MAX_STREAM_BYTES} bytes");
-                        break;
-                    }
-                },
-            },
-        }
-    }
-    http.stream_close(stream);
-    if (status < 200 || status >= 300) {
-        let body = match (from_utf8(acc)) {
-            Result.Ok(t) => ui.clip(t.trim(), MAX_ERROR_BODY),
-            Result.Err(_) => "",
-        };
-        let detail = if (body == "") { "" } else { ": ${body}" };
-        return Result.Ok(
-            Posted {
-                status: status,
-                headers: headers,
-                result: Result.Err("HTTP ${status}${detail}")
-            }
-        );
-    }
-    if (!kind.contains("text/event-stream")) {
-        outcome = match (from_utf8(acc)) {
-            Result.Err(_) => Result.Err("the reply is not UTF-8"),
-            Result.Ok(text) => match (reply_with_id(text, id)) {
-                Option.Some(found) => found,
-                Option.None => Result.Err(
-                    "the reply does not answer id ${id}: ${ui.clip(text.trim(), MAX_ERROR_BODY)}"
-                ),
-            },
-        };
-    }
-    Result.Ok(Posted { status: status, headers: headers, result: outcome })
-}
-
-// `initialize` + `initialized` por HTTP; se queda con la sesión y las instrucciones.
-fn connect_http(s: Server, timeout_ms: int) -> Result<Web, string> {
-    let lines = handshake().trim().split("\n");
-    let posted = post(s, "", lines[0], HELLO_ID, timeout_ms)?;
-    let result = match (posted.result) {
-        Result.Ok(r) => r,
-        Result.Err(e) => {
-            return Result.Err("initialize failed: ${e}");
-        },
-    };
-    let web = Web {
-        session_id: header_of(posted.headers, "mcp-session-id"),
-        next_id: HELLO_ID + 1,
-        instructions: match (json.get_string(result, "instructions")) {
-            Option.Some(text) => text.trim(),
-            Option.None => "",
-        }
-    };
-    // La notificación no tiene respuesta: un 202 (o cualquier 2xx) basta.
-    match (post(s, web.session_id, lines[1], 0 - 1, timeout_ms)) {
-        Result.Ok(_) => { },
-        Result.Err(e) => {
-            return Result.Err("initialized notification failed: ${e}");
-        },
-    }
-    Result.Ok(web)
-}
-
-// Una petición sobre la sesión HTTP. `Err` con `expired` = true si el servidor ya no
-// reconoce la sesión (404): el actor la reabre y reintenta una vez.
-fn exchange_http(
-    s: Server,
-    web: Web,
-    method: string,
-    params: Json,
-    timeout_ms: int
-) -> Result<Answer, string> {
-    let id = web.next_id;
-    web.next_id = web.next_id + 1;
-    let posted = post(s, web.session_id, request(id, method, params), id, timeout_ms)?;
-    if (posted.status == 404 && web.session_id != "") {
-        return Result.Err(SESSION_EXPIRED);
-    }
-    let result = posted.result?;
-    Result.Ok(Answer { result: result, instructions: web.instructions })
-}
-
-const SESSION_EXPIRED: string = "the server no longer knows this session";
-
-// Cierra la sesión HTTP: un DELETE con su id, que el servidor puede no admitir.
-fn disconnect_http(s: Server, web: Web) {
-    if (web.session_id == "") {
-        return;
-    }
-    match (http.request_bytes(
-        "DELETE",
-        s.url,
-        b"",
-        http_headers(s, web.session_id),
-        STOP_GRACE_MS
-    )) {
-        Result.Ok(_) => { },
-        Result.Err(_) => { },
-    }
-}
-
-// El actor HTTP: igual que el de stdio, pero lo que posee es una sesión, no un proceso.
-fn serve_http(s: Server) {
-    var web: Option<Web> = Option.None;
-    while (true) {
-        match (recv(s.link)) {
-            Option.None => break,
-            Option.Some(req) => match (req) {
-                Request.Stop(ack) => {
-                    match (web) {
-                        Option.Some(w) => disconnect_http(s, w),
-                        Option.None => { },
-                    }
-                    web = Option.None;
-                    send(ack, 1);
-                    break;
-                },
-                Request.Ask(method, params, timeout_ms, reply) => {
-                    // Dos intentos: el segundo solo si el servidor dio la sesión por caducada.
-                    var outcome: Result<Answer, string> = Result.Err("not attempted");
-                    for _ in 0..2 {
-                        let ready: Result<Web, string> = match (web) {
-                            Option.Some(w) => Result.Ok(w),
-                            Option.None => connect_http(s, timeout_ms),
-                        };
-                        match (ready) {
-                            Result.Err(e) => {
-                                outcome = Result.Err(e);
-                                break;
-                            },
-                            Result.Ok(w) => {
-                                web = Option.Some(w);
-                                outcome = exchange_http(s, w, method, params, timeout_ms);
-                                match (outcome) {
-                                    Result.Err(e) => {
-                                        if (e != SESSION_EXPIRED) {
-                                            break;
-                                        }
-                                        web = Option.None;
-                                    },
-                                    Result.Ok(_) => break,
-                                }
-                            },
-                        }
-                    }
-                    send(reply, outcome);
-                },
-            },
-        }
-    }
-}
-
-/// Starts the server's actor (its process is launched on the first request).
-pub fn start(s: Server) {
-    if (s.running) {
-        return;
-    }
-    s.running = true;
-    if (is_http(s)) {
-        spawn(fn() {
-            serve_http(s);
-        });
+// El servidor tal como lo quiere el paquete `mcp`.
+fn spec_of(s: Server) -> session.Server {
+    var spec = if (is_http(s)) {
+        session.http_server(s.name, s.url)
     } else {
-        spawn(fn() {
-            serve(s);
-        });
-    }
+        session.stdio_server(s.name, s.command, s.args)
+    };
+    spec.dir = s.dir;
+    spec.env = s.env;
+    spec.headers = s.headers;
+    spec.client_name = "raycode";
+    spec.client_version = config.VERSION;
+    spec.start_timeout_ms = DISCOVER_TIMEOUT_MS;
+    spec.call_timeout_ms = CALL_TIMEOUT_MS;
+    spec
 }
 
-/// Stops the server's actor and its process, waiting until both are gone.
+/// Opens the server's session if it is not open. A failure is the reason, in `note`.
+pub fn start(s: Server) -> Result<int, string> {
+    if (s.running) {
+        return Result.Ok(0);
+    }
+    let c = session.connect(spec_of(s))?;
+    s.live = [c];
+    s.running = true;
+    Result.Ok(0)
+}
+
+/// Closes the server's session and stops its process.
 pub fn stop(s: Server) {
     if (!s.running) {
         return;
     }
-    let ack: Channel<int> = Channel.new();
-    send(s.link, Request.Stop(ack));
-    recv(ack);
+    for c in s.live {
+        session.close(c);
+    }
+    s.live = [];
     s.running = false;
 }
 
@@ -1094,17 +394,15 @@ pub fn shutdown(servers: [Server]) {
     }
 }
 
-/// One request to the server, from any fiber: it goes through the actor's channel.
+/// One request to the server, from any fiber (a session is a channel to its actor). The
+/// timeout is the session's: the `mcp` package fixes it per server, not per request.
 pub fn ask(s: Server, method: string, params: Json, timeout_ms: int) -> Result<Answer, string> {
-    if (!s.running) {
+    if (!s.running || s.live.len() == 0) {
         return Result.Err("the MCP server '${s.name}' is not running");
     }
-    let reply: Channel<Result<Answer, string>> = Channel.new();
-    send(s.link, Request.Ask(method, params, timeout_ms, reply));
-    match (recv(reply)) {
-        Option.Some(outcome) => outcome,
-        Option.None => Result.Err("the MCP server '${s.name}' went away"),
-    }
+    let c = s.live[0];
+    let result = session.request(c, method, params)?;
+    Result.Ok(Answer { result: result, instructions: session.instructions(c) })
 }
 
 /// (Re)starts `s` and asks for its catalogue. On failure the server is stopped and marked
@@ -1115,11 +413,11 @@ pub fn discover(s: Server, timeout_ms: int) -> Result<[RemoteTool], string> {
     if (!s.enabled) {
         return Result.Ok([]);
     }
-    start(s);
-    let outcome: Result<[RemoteTool], string> = match (ask(s, "tools/list", empty_object(), timeout_ms)) {
-        Result.Ok(answer) => {
-            s.instructions = answer.instructions;
-            parse_tools(answer.result)
+    let outcome: Result<[RemoteTool], string> = match (start(s)) {
+        Result.Ok(_) => {
+            let c = s.live[0];
+            s.instructions = session.instructions(c);
+            session.tools(c).map(fn(ts: [protocol.Tool]) -> [RemoteTool] { ts.map(remote_of) })
         },
         Result.Err(e) => Result.Err(e),
     };
@@ -1127,13 +425,9 @@ pub fn discover(s: Server, timeout_ms: int) -> Result<[RemoteTool], string> {
         Result.Ok(tools) => {
             s.note = "";
             s.tool_count = tools.len();
-            // Los recursos son opcionales en el protocolo: un servidor sin ellos contesta
-            // con un error de método, y eso no es un fallo del servidor.
-            s.resources = match (ask(s, "resources/list", empty_object(), timeout_ms)) {
-                Result.Ok(answer) => match (parse_resources(answer.result)) {
-                    Result.Ok(r) => r,
-                    Result.Err(_) => [],
-                },
+            // Los recursos son opcionales: un servidor que no los ofrece tiene lista vacía.
+            s.resources = match (session.resources(s.live[0])) {
+                Result.Ok(r) => r.map(resource_of),
                 Result.Err(_) => [],
             };
         },
@@ -1151,15 +445,18 @@ pub fn discover(s: Server, timeout_ms: int) -> Result<[RemoteTool], string> {
 
 /// `tools/call` of `tool` (the raw server-side name) with the parsed `arguments`.
 pub fn call(s: Server, tool: string, arguments: Json, timeout_ms: int) -> Result<string, string> {
-    let params = obj(["name", "arguments"], [jstr(tool), arguments]);
-    let answer = ask(s, "tools/call", params, timeout_ms)?;
-    flatten(answer.result)
+    if (!s.running || s.live.len() == 0) {
+        return Result.Err("the MCP server '${s.name}' is not running");
+    }
+    session.call(s.live[0], tool, arguments)
 }
 
 /// `resources/read` of `uri`, as text.
 pub fn read_resource(s: Server, uri: string, timeout_ms: int) -> Result<string, string> {
-    let answer = ask(s, "resources/read", obj(["uri"], [jstr(uri)]), timeout_ms)?;
-    flatten_contents(answer.result)
+    if (!s.running || s.live.len() == 0) {
+        return Result.Err("the MCP server '${s.name}' is not running");
+    }
+    session.read_resource(s.live[0], uri)
 }
 
 /// The server that publishes `uri`, if any.

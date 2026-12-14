@@ -1,0 +1,48 @@
+// El puente con el paquete `llm`: la configuración de raycode (perfil, modo, nivel de
+// autonomía, cabeceras propias) se convierte en la de `llm`, que habla Anthropic y Chat
+// Completions. La API Responses de OpenAI no la cubre `llm`, y sigue en src/responses.ray.
+import llm/llm;
+import llm/config as llm_config;
+from src/config import Config, Api;
+import src/config;
+from src/tools import Tool;
+
+/// The dialect of `llm` for a profile, or "" for the Responses API, which `llm` does not speak.
+pub fn dialect_of(c: Config) -> string {
+    match (c.api) {
+        Api.Anthropic => llm_config.ANTHROPIC,
+        Api.OpenAI => llm_config.OPENAI,
+        Api.Responses => "",
+    }
+}
+
+/// The `llm` configuration of a profile. The URL goes whole (raycode's own rules decide the
+/// path), the system prompt carries the mode, the autonomy note and the MCP instructions, and
+/// the common headers (the client, the conversation id, `-H`) ride along.
+pub fn config_of(c: Config, attempts: int) -> llm.Config {
+    var l = llm_config.new_config(dialect_of(c), config.chat_url(c), c.model, c.api_key);
+    l.system = config.system_prompt(c);
+    l.max_tokens = c.max_tokens;
+    l.temperature = c.temperature;
+    l.timeout_ms = c.timeout_ms;
+    l.max_tokens_field = c.max_tokens_field;
+    l.max_attempts = attempts;
+    l.headers = config.common_headers(c);
+    l
+}
+
+/// What `llm` learned from the provider during a request (the name of the output ceiling, a
+/// temperature it refuses), written back to the profile.
+pub fn learn(c: Config, used: llm.Config) {
+    c.max_tokens_field = used.max_tokens_field;
+    c.temperature = used.temperature;
+}
+
+/// The tools as `llm` declares them.
+pub fn tools_of(tools: [Tool]) -> [llm.Tool] {
+    var out: [llm.Tool] = [];
+    for t in tools {
+        out.push(llm.Tool { name: t.name, description: t.description, schema: t.schema });
+    }
+    out
+}

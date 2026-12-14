@@ -18,7 +18,7 @@ import src/usage;
 import src/lineedit;
 import src/ui;
 import src/mcp;
-import src/message;
+import llm/message;
 import src/picker;
 import src/paths;
 import src/permissions;
@@ -48,7 +48,8 @@ fn banner(s: agent.Session) {
     }
     let flow = if (c.stream) { "streaming" } else { "no streaming" };
     print(
-        ui.dim("sampling ") + "max_tokens ${c.max_tokens} · temperature ${ui.fmt_float(c.temperature, 2)} · max_steps ${c.max_steps} · ${flow}"
+        ui.dim("sampling ")
+            + "max_tokens ${c.max_tokens} · temperature ${ui.fmt_float(c.temperature, 2)} · max_steps ${c.max_steps} · ${flow}"
     );
     print(ui.dim("workspace ") + paths.root());
     if (c.key_source != "") {
@@ -365,7 +366,8 @@ fn apply_setting(s: agent.Session, key: string, value: string) {
         }
     } else {
         print(
-            ui.red("! ") + "unknown setting '${key}' (max-tokens, temperature, max-steps, timeout-ms)"
+            ui.red("! ")
+                + "unknown setting '${key}' (max-tokens, temperature, max-steps, timeout-ms)"
         );
     }
 }

@@ -681,7 +681,8 @@ fn tool_read_resource(servers: [Server], a: Json) -> Result<string, string> {
         Result.Ok(text)
     } else {
         Result.Ok(
-            text.substring(0, MAX_RESOURCE) + "\n… [truncated, ${text.len() - MAX_RESOURCE} more characters]"
+            text.substring(0, MAX_RESOURCE)
+                + "\n… [truncated, ${text.len() - MAX_RESOURCE} more characters]"
         )
     }
 }

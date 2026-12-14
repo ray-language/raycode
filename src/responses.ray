@@ -16,10 +16,9 @@ import std/json;
 from std/json import Json;
 from src/config import Config;
 import src/config;
-from src/message import Message, ToolCall, Reply;
-import src/message;
+from llm/message import Message, ToolCall, Reply, Usage;
+import llm/message;
 from src/tools import Tool;
-from src/usage import Usage;
 
 fn jstr(s: string) -> Json {
     Json.JStr(s)
@@ -191,10 +190,8 @@ fn usage_of(root: Json) -> Usage {
         input_tokens: 0,
         output_tokens: 0,
         cached_tokens: 0,
-        requests: 1,
         latency_ms: 0,
-        measured: 0,
-        estimated: 0
+        measured: false
     };
     match (json.member(root, "usage")) {
         Option.Some(u) => {
@@ -202,7 +199,7 @@ fn usage_of(root: Json) -> Usage {
             used.output_tokens = int_or(u, "output_tokens", 0);
             used.cached_tokens = cached_of(u);
             if (used.input_tokens > 0 || used.output_tokens > 0) {
-                used.measured = 1;
+                used.measured = true;
             }
         },
         Option.None => { },
@@ -295,10 +292,8 @@ pub fn assembly() -> Assembly {
             input_tokens: 0,
             output_tokens: 0,
             cached_tokens: 0,
-            requests: 1,
             latency_ms: 0,
-            measured: 0,
-            estimated: 0
+            measured: false
         },
         stop_reason: "",
         model: "",
