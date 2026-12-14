@@ -58,7 +58,7 @@ Con el toolchain de [raylang](https://github.com/ray-language/raylang) instalado
 (`curl -sSfL https://raylang.dev/install.sh | sh`) y Rust en el PATH para el build nativo:
 
 ```sh
-ray fetch                                              # el paquete `net`, según ray.lock
+ray fetch                                              # los paquetes, según ray.lock
 ray build --native main.ray -o bin/raycode --release   # binario de código máquina
 ln -sf "$PWD/bin/raycode" ~/.local/bin/raycode         # una vez
 ```
@@ -115,8 +115,10 @@ se suman las herramientas de cualquier [servidor MCP](#servidores-mcp).
   sus modelos de razonamiento y de código —pedirlos en `chat/completions` da un 404— y que
   no es la misma API con otra ruta: el prompt es `instructions`, los mensajes son ítems con
   contenido tipado y la respuesta de una herramienta es un ítem sin rol. El agente no sabe
-  con cuál está hablando: los adaptadores traducen desde y hacia el modelo canónico
-  de `src/message.ray`.
+  con cuál está hablando: Chat Completions y Messages los habla el paquete
+  [`llm`](https://github.com/ray-language/llm), con su modelo de conversación (`Message`,
+  `ToolCall`, `Reply`); Responses, que `llm` no cubre, lo traduce `src/responses.ray` a ese
+  mismo modelo.
 - **Respuesta en directo.** Con `stream: true` el texto se pinta según llega, por
   bloques (y si el endpoint ignora el streaming y contesta un JSON normal, se lee como
   respuesta suelta en vez de quedarse en blanco): en cuanto un bloque cierra (una línea en blanco fuera de una cerca) ya es
@@ -461,10 +463,9 @@ Entorno: `RAYCODE_PROFILE`, `RAYCODE_BASE_URL`, `RAYCODE_MODEL`, `RAYCODE_API_KE
 | `bin/raycode` | el binario nativo instalado (se reconstruye con `ray build --native`) |
 | `bin/raycode-dev` | lanzador de desarrollo: el fuente con `ray run` y espacio de trabajo explícito |
 | `src/config.ray` | perfiles, entorno, banderas, URL del endpoint |
-| `src/message.ray` | modelo canónico de conversación (`Message`, `ToolCall`, `Reply`) |
-| `src/openai.ray` | adaptador `/v1/chat/completions` (OpenAI y llama.cpp) |
-| `src/anthropic.ray` | adaptador `/v1/messages` |
-| `src/client.ray` | transporte HTTP, cronometraje y sondeo del modelo |
+| `src/bridge.ray` | la configuración de raycode convertida a la del paquete `llm` |
+| `src/responses.ray` | adaptador `/v1/responses` (la API que `llm` no cubre) |
+| `src/client.ray` | el transporte: `llm` para Chat Completions y Messages, el propio para Responses; sondeo del modelo |
 | `src/tools.ray` | catálogo de herramientas y su ejecución protegida |
 | `src/mcp.ray` | cliente MCP por stdio: configuración, un actor por servidor sobre `stdin_pipe`, `tools/list` y `tools/call` |
 | `src/agent.ray` | el bucle: pedir → ejecutar herramientas → repetir |
@@ -474,8 +475,11 @@ Entorno: `RAYCODE_PROFILE`, `RAYCODE_BASE_URL`, `RAYCODE_MODEL`, `RAYCODE_API_KE
 | `install.sh` | instalador del binario desde la GitHub Release |
 | `.github/workflows/release.yml` | compila y publica los binarios al empujar un tag `v*` |
 
-Dependencia externa única: el paquete `net` de raylang (para `net/http`), declarado
-desde el registro en `ray.toml` (`net = "^0.3.3"`) y fijado en `ray.lock`. Todo lo demás sale de la **biblioteca estándar de raylang**, no
+Dependencias: los paquetes `llm` (conversación con el modelo en los dialectos de Anthropic y
+de Chat Completions: cuerpos, streaming, reintentos, la corrección de parámetros que el
+proveedor rechaza) y `net` (`net/http`, para Responses y el sondeo), declarados desde el
+índice en `ray.toml` y fijados en `ray.lock`; `agent` y `mcp` están declarados para la
+siguiente etapa. Todo lo demás sale de la **biblioteca estándar de raylang**, no
 de código propio ni de terceros: `std/markdown` parsea la respuesta del modelo (aquí
 solo se pinta el AST), `std/term` da el modo crudo, la decodificación de teclas y el
 tamaño de la ventana, `std/io` la lectura con plazo, y `std/json`, `std/process`,
@@ -502,7 +506,7 @@ puede pedir `releases/latest/download/…` sin pasar por la API de GitHub.
 
 El toolchain de raylang se instala en cada runner desde su propia Release con el mismo
 `install.sh` que usa un desarrollador, fijado a la versión `RAYLANG_VERSION` del workflow
-para que una release de raycode sea reproducible; `ray fetch` trae el paquete `net` según
+para que una release de raycode sea reproducible; `ray fetch` trae los paquetes según
 `ray.lock`. No hace falta ningún secreto.
 
 `workflow_dispatch` ejecuta lo mismo sin tocar ninguna Release: compila, prueba y deja

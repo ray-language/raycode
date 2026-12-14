@@ -18,7 +18,7 @@ import src/usage;
 import src/lineedit;
 import src/ui;
 import src/mcp;
-import src/message;
+import llm/message;
 import src/picker;
 import src/paths;
 import src/permissions;

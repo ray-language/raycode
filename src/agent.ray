@@ -9,8 +9,8 @@
 // para que el historial siga siendo válido en el siguiente turno.
 from src/config import Config;
 import src/config;
-from src/message import Message, ToolCall, Reply;
-import src/message;
+from llm/message import Message, ToolCall, Reply;
+import llm/message;
 from src/tools import Tool;
 import src/tools;
 import src/permissions;
@@ -208,7 +208,10 @@ enum Signal {
 fn call_model(s: Session, label: string, width: int, raw: bool, watch: bool) -> Step {
     let signals: Channel<Signal> = Channel.new();
     let stop: Channel<int> = Channel.new();
-    let box: Channel<Result<Reply, string>> = Channel.new();
+    // La respuesta y lo que `llm` aprendió del proveedor en la copia de la configuración que
+    // tiene la fibra (el nombre del tope de salida, una temperatura que rechaza): se aplica
+    // aquí, a la de verdad, o cada petición pagaría el mismo rechazo.
+    let box: Channel<(Result<Reply, string>, string, float)> = Channel.new();
     let streaming = s.config.stream;
     spawn(fn() {
         // Bajo `try_call`: si la fibra trabajadora muriera de un panic, nadie avisaría al
@@ -226,7 +229,7 @@ fn call_model(s: Session, label: string, width: int, raw: bool, watch: bool) -> 
             Result.Ok(sent) => sent,
             Result.Err(e) => Result.Err("the request failed: ${e}"),
         };
-        send(box, outcome);
+        send(box, (outcome, s.config.max_tokens_field, s.config.temperature));
         send(signals, Signal.Done);
     });
     if (watch) {
@@ -272,9 +275,13 @@ fn call_model(s: Session, label: string, width: int, raw: bool, watch: bool) -> 
     flush(brush);
     match (recv(box)) {
         Option.None => Step.Failed("the request fiber produced nothing"),
-        Option.Some(outcome) => match (outcome) {
-            Result.Ok(reply) => Step.Ready(reply),
-            Result.Err(e) => Step.Failed(e),
+        Option.Some((outcome, field, temperature)) => {
+            s.config.max_tokens_field = field;
+            s.config.temperature = temperature;
+            match (outcome) {
+                Result.Ok(reply) => Step.Ready(reply),
+                Result.Err(e) => Step.Failed(e),
+            }
         },
     }
 }
@@ -700,8 +707,8 @@ fn run_turn(s: Session, width: int, raw: bool) -> Result<Usage, string> {
                 continue;
             },
             Step.Ready(reply) => {
-                turn = usage.add(turn, reply.usage);
-                s.total = usage.add(s.total, reply.usage);
+                turn = usage.add(turn, usage.of(reply.usage));
+                s.total = usage.add(s.total, usage.of(reply.usage));
                 s.history.push(reply.message);
                 let calls = reply.message.tool_calls;
                 // Con streaming la respuesta ya se pintó mientras llegaba.
