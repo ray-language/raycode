@@ -467,7 +467,7 @@ Entorno: `RAYCODE_PROFILE`, `RAYCODE_BASE_URL`, `RAYCODE_MODEL`, `RAYCODE_API_KE
 | `src/responses.ray` | adaptador `/v1/responses` (la API que `llm` no cubre) |
 | `src/client.ray` | el transporte: `llm` para Chat Completions y Messages, el propio para Responses; sondeo del modelo |
 | `src/tools.ray` | catálogo de herramientas y su ejecución protegida |
-| `src/mcp.ray` | cliente MCP por stdio: configuración, un actor por servidor sobre `stdin_pipe`, `tools/list` y `tools/call` |
+| `src/mcp.ray` | `mcp.json`, el estado de cada servidor y los nombres `mcp__…` del catálogo; el transporte (stdio y HTTP) es el del paquete `mcp` |
 | `src/agent.ray` | el bucle: pedir → ejecutar herramientas → repetir |
 | `src/usage.ray` | contabilidad de tokens, peticiones y latencia |
 | `src/ui.ray` | color ANSI y formateadores de terminal |
@@ -478,8 +478,10 @@ Entorno: `RAYCODE_PROFILE`, `RAYCODE_BASE_URL`, `RAYCODE_MODEL`, `RAYCODE_API_KE
 Dependencias: los paquetes `llm` (conversación con el modelo en los dialectos de Anthropic y
 de Chat Completions: cuerpos, streaming, reintentos, la corrección de parámetros que el
 proveedor rechaza) y `net` (`net/http`, para Responses y el sondeo), declarados desde el
-índice en `ray.toml` y fijados en `ray.lock`; `agent` y `mcp` están declarados para la
-siguiente etapa. Todo lo demás sale de la **biblioteca estándar de raylang**, no
+índice en `ray.toml` y fijados en `ray.lock`; `mcp` (el cliente MCP: sesiones por stdio y
+Streamable HTTP, relanzar un servidor caído, reabrir una sesión caducada) y `agent`, declarado
+para cuando cubra lo que el bucle de `src/agent.ray` necesita (parar una herramienta en curso,
+Responses). Todo lo demás sale de la **biblioteca estándar de raylang**, no
 de código propio ni de terceros: `std/markdown` parsea la respuesta del modelo (aquí
 solo se pinta el AST), `std/term` da el modo crudo, la decodificación de teclas y el
 tamaño de la ventana, `std/io` la lectura con plazo, y `std/json`, `std/process`,

@@ -16,6 +16,7 @@ import std/fs;
 import src/render;
 import src/syntax;
 import src/mcp;
+import mcp/protocol;
 import std/json;
 import std/process;
 import net/webserver;
@@ -1455,18 +1456,19 @@ fn mcp_config_takes_comments_and_trailing_commas() {
 
 @test
 fn mcp_handshake_and_requests_are_json_lines() {
-    let lines = mcp.handshake().trim().split("\n");
-    assert_eq(lines.len(), 2);
-    assert(lines[0].contains("\"method\":\"initialize\""));
-    assert(lines[0].contains("\"id\":1"));
-    assert(lines[0].contains(mcp.PROTOCOL_VERSION));
-    assert(lines[1].contains("notifications/initialized"));
-    assert(!lines[1].contains("\"id\""));
+    // Las líneas las escribe el paquete `mcp`; aquí se comprueba lo que raycode le pide.
+    let hello = protocol.initialize("raycode", config.VERSION);
+    assert(hello.contains("\"method\":\"initialize\""));
+    assert(hello.contains("\"id\":1"));
+    assert(hello.contains(protocol.PROTOCOL_VERSION));
+    assert(hello.contains("raycode"));
+    let done = protocol.notification("notifications/initialized");
+    assert(!done.contains("\"id\""));
     let params = match (json.parse(`{"name":"ray_fmt","arguments":{"code":"fn main() {}"}}`)) {
         Result.Ok(j) => j,
         Result.Err(e) => panic(e),
     };
-    let line = mcp.request(7, "tools/call", params);
+    let line = protocol.request(7, "tools/call", params);
     assert(!line.contains("\n"));
     assert(line.contains("\"id\":7"));
     assert(line.contains("\"name\":\"ray_fmt\""));
@@ -1475,17 +1477,20 @@ fn mcp_handshake_and_requests_are_json_lines() {
 @test
 fn mcp_pick_selects_the_reply_by_id_and_skips_noise() {
     let output = "starting up\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n";
-    match (mcp.pick(output, 2)) {
-        Option.Some(j) => match (json.member(j, "result")) {
-            Option.Some(_) => { },
-            Option.None => panic("expected a result"),
-        },
-        Option.None => panic("expected the reply with id 2"),
+    var found: [Result<json.Json, string>] = [];
+    var stray = 0;
+    for line in output.split("\n") {
+        match (protocol.reply_with_id(line, 2)) {
+            Option.Some(r) => found.push(r),
+            Option.None => { },
+        }
+        if (protocol.reply_with_id(line, 7).is_some()) {
+            stray = stray + 1;
+        }
     }
-    match (mcp.pick(output, 7)) {
-        Option.Some(_) => panic("expected None"),
-        Option.None => { },
-    }
+    assert_eq(found.len(), 1);
+    assert(found[0].is_ok());
+    assert_eq(stray, 0);
 }
 
 @test
