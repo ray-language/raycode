@@ -233,8 +233,7 @@ fn tool_failures_come_back_as_text() {
     assert(tools.execute(reg, no_servers(), "nope", "{}").contains("unknown tool"));
     assert(tools.execute(reg, no_servers(), "read_file", "not json").contains("not valid JSON"));
     assert(tools.execute(reg, no_servers(), "read_file", "{}").contains("missing required string"));
-    assert(tools
-        .execute(reg, no_servers(), "read_file", `{"path":"/nonexistent/x"}`)
+    assert(tools.execute(reg, no_servers(), "read_file", `{"path":"/nonexistent/x"}`)
         .starts_with("error:"));
 }
 
@@ -245,8 +244,7 @@ fn the_shell_tool_is_opt_in() {
     assert(tools.offers(tools.registry(true), "run_command"));
     assert(!tools.offers(tools.registry(false), "run_command"));
     // Y sin `--allow-exec` no se ejecuta aunque el modelo lo pida por su nombre.
-    assert(tools
-        .execute(tools.registry(false), no_servers(), "run_command", `{"command":"echo no"}`)
+    assert(tools.execute(tools.registry(false), no_servers(), "run_command", `{"command":"echo no"}`)
         .contains("unknown tool"));
 }
 
@@ -703,8 +701,7 @@ fn paths_resolve_against_the_workspace() {
     // esto contra lo que se compara todo lo demás.
     assert(paths.root().starts_with("/"));
     let reg = tools.registry(false);
-    assert(tools
-        .execute(reg, no_servers(), "read_file", `{"path":"ray.toml"}`)
+    assert(tools.execute(reg, no_servers(), "read_file", `{"path":"ray.toml"}`)
         .contains("raycode"));
 }
 
@@ -872,12 +869,10 @@ fn search_finds_where_things_are() {
     assert(out.contains("src/permissions.ray:"));
     // Y lo que no está, se dice sin rodeos. (Se busca en `src`: este archivo es parte del
     // árbol, y una búsqueda de algo que solo aparece aquí se encontraría a sí misma.)
-    assert(tools
-        .execute(reg, no_servers(), "search", `{"query":"qqxzv absent token","path":"src"}`)
+    assert(tools.execute(reg, no_servers(), "search", `{"query":"qqxzv absent token","path":"src"}`)
         .contains("no match"));
     // Una expresión regular rota se rechaza donde se escribe, no se manda a buscar.
-    assert(tools
-        .execute(reg, no_servers(), "search", `{"query":"[unclosed","is_regex":true}`)
+    assert(tools.execute(reg, no_servers(), "search", `{"query":"[unclosed","is_regex":true}`)
         .contains("valid regular expression"));
 }
 
@@ -1071,8 +1066,7 @@ fn the_output_ceiling_goes_under_the_name_the_endpoint_wants() {
 fn a_provider_error_is_told_in_words() {
     // El mensaje del proveedor dice más que cualquier suposición, y es lo que se enseña.
     let refused = `{"error":{"message":"Incorrect API key provided: sk-xxx"}}`;
-    assert(client
-        .explain_status(401, refused, "https://api.openai.com/v1/chat/completions", "gpt-5")
+    assert(client.explain_status(401, refused, "https://api.openai.com/v1/chat/completions", "gpt-5")
         .starts_with("the key was refused: Incorrect API key"));
     // Sin mensaje, se dice qué mirar.
     assert(client.explain_status(403, "", "https://x.test", "").contains("/key"));
